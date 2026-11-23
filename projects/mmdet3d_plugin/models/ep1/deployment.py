@@ -226,8 +226,8 @@ class FixedRigDeployment(nn.Module):
 DYNAMIC_INPUT_NAMES = ['img', 'projection_mat', 'occ_ego2img'] + INPUT_NAMES[1:]
 
 
-class DynamicRigDeployment(nn.Module):
-    """S6 runtime camera geometry; only image dimensions are fixed."""
+class RuntimeDetectionDeployment(nn.Module):
+    """Common runtime projection and history adapter."""
     def __init__(self, model, image_wh):
         super().__init__()
         self.model = copy.deepcopy(model).eval()
@@ -240,6 +240,11 @@ class DynamicRigDeployment(nn.Module):
             if isinstance(module, DeformableFeatureAggregation):
                 module.feature_sampling = numeric_boundary_sampling
                 module.multi_view_level_fusion = MethodType(rank_six_fusion, module)
+
+class DynamicRigDeployment(RuntimeDetectionDeployment):
+    """S6 runtime camera geometry; only image dimensions are fixed."""
+    def __init__(self, model, image_wh):
+        super().__init__(model, image_wh)
         from .fastbev import FastBEVViewTransform
         if not isinstance(self.model.occ_branch.view_transform, FastBEVViewTransform):
             raise ValueError('Dynamic LQ560 export now supports S6 FastBEV only')
