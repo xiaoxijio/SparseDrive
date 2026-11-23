@@ -1,5 +1,7 @@
 # S7 动态外参导出和 LQ560 编译
 
+S7 单次 ORTM 调用见 [单图部署流程](s7_single_onnx_compile.md)。
+
 S7 从 `ckpt/s7.pth` 导出两个 ONNX。每帧依次运行前段 ORTM、主机索引池化、OCC 后段 ORTM。投影矩阵随帧传入，图像尺寸固定。
 
 | 环节 | 输入 | 输出 |

@@ -78,7 +78,7 @@ def write_frame(root, frame, names, arrays):
     paths = []
     for name, value in zip(names, arrays):
         path = folder / f'{name}.bin'
-        value.astype(np.float32, copy=False).tofile(path)
+        value.tofile(path)
         paths.append(str(path))
     return ' '.join(paths)
 
