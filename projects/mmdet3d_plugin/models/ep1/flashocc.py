@@ -177,8 +177,11 @@ class IndexedLSSViewTransform(LSSViewTransform):
     """Gather all valid S5 rays, then sum depth-weighted features per BEV cell."""
 
     def forward(self, feature, img2ego):
+        return self.pool_prediction(self.depth_net(feature.float()), img2ego)
+
+    def pool_prediction(self, prediction, img2ego):
+        """Aggregate the depth/context tensor using the current frame calibration."""
         batch_size, cameras = img2ego.shape[:2]
-        prediction = self.depth_net(feature.float())
         depth = prediction[:, :self.num_depth].softmax(1).reshape(-1)
         context = prediction[:, self.num_depth:].permute(0, 2, 3, 1)
         height, width = context.shape[1:3]
