@@ -8,11 +8,11 @@ model = dict(occ_branch=dict(type='IndexedFlashOccBranch'))
 
 # Standard PyTorch pooling needs more memory than the fused S5 CUDA kernel.
 num_gpus = 4
-batch_size = 4
+batch_size = 12
 num_iters_per_epoch = 28130 // (num_gpus * batch_size)
 num_epochs = 6
 data = dict(samples_per_gpu=batch_size, workers_per_gpu=8)
 optimizer = dict(lr=1e-5)
-lr_config = dict(warmup_iters=500)
+lr_config = dict(warmup_iters=167)
 runner = dict(max_iters=num_iters_per_epoch * num_epochs)
 checkpoint_config = dict(interval=num_iters_per_epoch, max_keep_ckpts=3)
