@@ -1,18 +1,33 @@
-"""Export S6 with fixed or runtime camera matrices and runtime history."""
+"""Export EP1 models for LQ560: S1/S6 fixed-or-dynamic and S7 single ONNX."""
 import argparse
+import json
 import warnings
 import sys
+from pathlib import Path
+from types import MethodType
+
+import numpy as np
+import onnx
+import torch
+from mmdet.datasets import build_dataset
+from torch import nn
+from torch.nn import functional as F
+
+from projects.mmdet3d_plugin.models.blocks import DeformableFeatureAggregation
+from projects.mmdet3d_plugin.models.ep1.deployment import (
+    DynamicRigDeployment, DYNAMIC_INPUT_NAMES, INPUT_NAMES, OUTPUT_NAMES,
+    RuntimeDetectionDeployment, history_is_valid)
+from projects.mmdet3d_plugin.models.ep1.flashocc import IndexedLSSViewTransform
+from tools.ep1_common import (
+    load_model, sample_to_device, make_export_inputs, occ_forward_projection)
+from tools.prepare_runtime_inputs import pack_indices
 
 # This notice concerns a future MMCV release, not this pinned environment.
 warnings.filterwarnings("ignore", message=r"On January 1, 2023, MMCV will release.*", category=UserWarning)
-from pathlib import Path
-import numpy as np
-import torch
-from mmdet.datasets import build_dataset
-from tools.s6_sampling_layout import aggregate_in_sampling_layout, move_sampling_mask
-from tools.ep1_common import load_model, sample_to_device, make_export_inputs, occ_forward_projection
-from projects.mmdet3d_plugin.models.ep1.deployment import (
-    DynamicRigDeployment, DYNAMIC_INPUT_NAMES, OUTPUT_NAMES)
+
+FRONT_INPUTS = ['img', 'projection_mat'] + INPUT_NAMES[1:]
+DEFAULT_BUCKETS = [(8, 3600), (16, 3000), (32, 800), (64, 320), (128, 112),
+                   (256, 40), (512, 8), (1024, 2)]
 
 
 def align_cache_rows(expected, actual):
@@ -31,21 +46,360 @@ def align_cache_rows(expected, actual):
             aligned[index][batch, rows] = actual[index][batch, columns]
     return aligned
 
+
+def move_sampling_mask(model):
+    """Move a 0/1 mask to grouped weights; preserve the original reduction order."""
+    m = onnx.shape_inference.infer_shapes(model)
+    by = {n.name: n for n in m.graph.node}
+    shapes = {v.name: [d.dim_value for d in v.type.tensor_type.shape.dim] for v in m.graph.value_info}
+    insert = {}; changed = []
+    for n in m.graph.node:
+        if n.op_type != 'Mul' or not n.name.startswith('/det_head/layers.') or not n.name.endswith('/Mul_3') or n.name.count('/') != 3:
+            continue
+        base = n.name[:-len('Mul_3')]; target = by.get(base + 'Mul_5')
+        if target is None:
+            continue
+        weights = target.input[1]; shape = shapes[weights]
+        if len(shape) != 6 or shape[-1] != 1:
+            continue
+        q, cameras, levels, points, groups, _ = shape
+        mask = n.input[1]; n.op_type = 'Identity'; del n.input[1:]
+        key = base + 'small_mask_shape'; out = base + 'small_mask'; masked = base + 'masked_weights'
+        m.graph.initializer.append(onnx.numpy_helper.from_array(np.array([q, cameras, 1, points, 1, 1], np.int64), key))
+        insert[target.name] = [onnx.helper.make_node('Reshape', [mask, key], [out], name=out),
+                               onnx.helper.make_node('Mul', [weights, out], [masked], name=masked)]
+        target.input[1] = masked; changed.append(base)
+    nodes = []
+    for n in m.graph.node:
+        nodes.extend(insert.get(n.name, [])); nodes.append(n)
+    del m.graph.node[:]; m.graph.node.extend(nodes); del m.graph.value_info[:]
+    onnx.checker.check_model(m)
+    return m, changed
+
+
+def aggregate_in_sampling_layout(model):
+    """Reduce cameras and levels before transposing the sampled features."""
+    model = onnx.shape_inference.infer_shapes(model)
+    shapes = {v.name: [d.dim_value for d in v.type.tensor_type.shape.dim]
+              for v in model.graph.value_info}
+    consumers = {}
+    for node in model.graph.node:
+        for value in node.input:
+            consumers.setdefault(value, []).append(node)
+    replacements = {}
+    obsolete = set()
+    for transpose in model.graph.node:
+        if transpose.op_type != 'Transpose' or not transpose.name.endswith('/Transpose'):
+            continue
+        prefix = transpose.name.rsplit('/', 1)[0] + '/'
+        if not prefix.startswith('/det_head/layers.') or prefix.count('/') != 3:
+            continue
+        chain = []
+        current = transpose
+        for kind in ('Identity', 'Reshape', 'Mul', 'ReduceSum', 'ReduceSum', 'Reshape'):
+            users = consumers.get(current.output[0], [])
+            if len(users) != 1 or users[0].op_type != kind or users[0].input[0] != current.output[0]:
+                break
+            current = users[0]
+            chain.append(current)
+        if len(chain) != 6:
+            continue
+        mask, reshape, multiply, cameras_sum, levels_sum, output = chain
+        perm = next(onnx.helper.get_attribute_value(a) for a in transpose.attribute if a.name == 'perm')
+        if list(perm) != [0, 4, 1, 2, 5, 3]:
+            continue
+        b, cams, levels, channels, queries, points = shapes[transpose.input[0]]
+        q, c, l, p, groups, singleton = shapes[multiply.input[1]]
+        if (b, q, c, l, p, singleton) != (1, queries, cams, levels, points, 1):
+            continue
+        group_width = channels // groups
+        stem = prefix + 'sampling_layout_'
+        nodes = []
+
+        def constant(name, values):
+            key = stem + name
+            model.graph.initializer.append(onnx.numpy_helper.from_array(np.asarray(values, dtype=np.int64), key))
+            return key
+
+        def op(kind, name, inputs, out=None, **attrs):
+            key = stem + name
+            out = out or key
+            nodes.append(onnx.helper.make_node(kind, inputs, [out], name=key, **attrs))
+            return out
+
+        def view(name, value, shape, out=None):
+            return op('Reshape', name, [value, constant(name + '_shape', shape)], out)
+
+        # GridSample already produces camera, level, channel, query, point.
+        # Transpose the grouped scalar weights instead of the 32x larger values.
+        weights = view('weights_5d', multiply.input[1], [q, c, l, p, groups])
+        weights = op('Transpose', 'weights_permute', [weights], perm=[1, 2, 4, 0, 3])
+        weights = view('weights_flat', weights, [c*l*groups, 1, q*p])
+        values = view('values_flat', transpose.input[0], [c*l*groups, group_width, q*p])
+        values = op('Mul', 'weighted', [values, weights])
+        values = view('separate_axes', values, [c, l, channels, q*p])
+        axis = constant('sum_axis', [0])
+        values = op('ReduceSum', 'sum_cameras', [values, axis], keepdims=0)
+        values = op('ReduceSum', 'sum_levels', [values, axis], keepdims=0)
+        values = op('Transpose', 'output_permute', [values], perm=[1, 0])
+        view('output', values, [1, q, p, channels], output.output[0])
+        replacements[output.name] = nodes
+        obsolete.update([transpose.name, mask.name, reshape.name, multiply.name,
+                         cameras_sum.name, levels_sum.name])
+    new_nodes = []
+    for node in model.graph.node:
+        if node.name not in obsolete:
+            new_nodes.extend(replacements.get(node.name, [node]))
+    del model.graph.node[:]
+    model.graph.node.extend(new_nodes)
+    del model.graph.value_info[:]
+    onnx.checker.check_model(model)
+    return model, len(replacements)
+
+
+def project_points_export(key_points, projection_mat, image_wh):
+    """Project keypoints as ``2*x_norm, 2*y_norm`` with one reciprocal divide.
+
+    Scaling the projection rows by ``2/image_wh`` folds the image-size
+    normalization and the ``2*x-1`` grid conversion into the 4x4 matrix. The
+    only remaining runtime divide is ``1/z`` on one channel, instead of the
+    original two-channel ``xy/z`` followed by another division.
+    """
+    if image_wh is None:
+        raise ValueError('Optimized S7 sampling expects image_wh')
+    pts_extend = torch.cat([key_points, torch.ones_like(key_points[..., :1])], dim=-1)
+    scale = torch.cat([2.0 / image_wh, image_wh.new_ones(image_wh.shape[:-1] + (2,))], dim=-1)
+    matrix = projection_mat * scale[..., :, None]
+    points = torch.matmul(matrix[:, :, None, None], pts_extend[:, None, ..., None]).squeeze(-1)
+    z = torch.clamp(points[..., 2:3], min=1e-5)
+    # torch.div with a tensor numerator exports as ONNX Div; a Python
+    # `1.0 / z` becomes Reciprocal, which OMG 2.1.6 does not support.
+    inverse = torch.div(torch.ones_like(z), z)
+    return points[..., :2] * inverse
+
+
+def optimized_boundary_sampling(feature_maps, key_points, projection_mat,
+                                image_wh=None, strict_image_bounds=False):
+    """Per-level sampling in the native [cams, channels, queries, points] layout.
+
+    Deliberately no [query, cams, ..., channel] permute here: the old export
+    transposed the 32x larger value tensor. Keeping NHWC-like memory order
+    makes the later grouping a free Reshape and only the small weights tensor
+    is transposed.
+    """
+    points = project_points_export(key_points, projection_mat, image_wh)
+    # points are 2*x_norm, 2*y_norm: the original 0..1 bounds become 0..2.
+    valid_xy = (points > 0).to(points.dtype) * (points < 2).to(points.dtype)
+    valid = valid_xy[..., 0] * valid_xy[..., 1]
+    grid = (points - 1).flatten(end_dim=1)
+    bs, num_cams = feature_maps[0].shape[:2]
+    num_anchor, num_pts = key_points.shape[1:3]
+    features = []
+    for feature_map in feature_maps:
+        sampled = F.grid_sample(feature_map.flatten(end_dim=1), grid, align_corners=False)
+        sampled = sampled.reshape(bs, num_cams, feature_map.shape[2], num_anchor, num_pts)
+        if strict_image_bounds:
+            sampled = sampled * valid[:, :, None, :, :].to(sampled)
+        features.append(sampled.contiguous())
+    return features
+
+
+def optimized_rank_six_fusion(self, features, weights):
+    """Fuse cameras per level, then add levels; no level Concat in the graph."""
+    b, q, cams, levels, points, groups = weights.shape
+    if len(features) != levels:
+        raise ValueError(f'Expected {levels} sampled levels, got {len(features)}')
+    group_dims = self.group_dims
+    result = None
+    for level, feature in enumerate(features):
+        # [cams, C, q, points] -> [cams, groups, group_dims, q*points]
+        values = feature.reshape(b, cams, groups, group_dims, q * points)
+        # Only the small weights tensor needs the layout transpose.
+        weight = weights[:, :, :, level].permute(0, 2, 4, 1, 3)
+        weight = weight.reshape(b, cams, groups, 1, q * points)
+        partial = (values * weight).sum(1).reshape(b, groups * group_dims, q * points)
+        result = partial if result is None else result + partial
+    return result.transpose(1, 2).reshape(b, q, points, self.embed_dims)
+
+
+def export_module(module, args, path, inputs, outputs):
+    from onnxsim import simplify
+    torch.onnx.export(module, args, str(path), input_names=inputs,
+                      output_names=outputs, opset_version=16)
+    graph = onnx.load(str(path))
+    for node in graph.graph.node:
+        if node.op_type == 'Resize' and any(a.name == 'mode' and a.s == b'linear' for a in node.attribute):
+            for attr in node.attribute:
+                if attr.name == 'coordinate_transformation_mode' and attr.s == b'half_pixel':
+                    attr.s = b'pytorch_half_pixel'
+    graph, success = simplify(graph)
+    if not success:
+        raise RuntimeError(f'onnxsim validation failed for {path}')
+    onnx.checker.check_model(graph)
+    onnx.save(graph, str(path))
+
+
+def write_frame(root, frame, names, arrays):
+    folder = root / f'{frame:04d}'
+    folder.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for name, value in zip(names, arrays):
+        path = folder / f'{name}.bin'
+        value.tofile(path)
+        paths.append(str(path))
+    return ' '.join(paths)
+
+
+class OnnxIndexedOcc(nn.Module):
+    def __init__(self, branch, buckets):
+        super().__init__()
+        view = branch.view_transform
+        self.depth_net, self.encoder, self.head = view.depth_net, branch.bev_encoder, branch.occ_head
+        self.depth_bins, self.channels = view.num_depth, view.out_channels
+        self.ny, self.nx = view.ny, view.nx
+        self.buckets = buckets
+
+    def forward(self, feature, indices):
+        prediction = self.depth_net(feature.float())
+        depth = prediction[:, :self.depth_bins].softmax(1).reshape(-1)
+        depth = torch.cat((depth, depth.new_zeros(1)))
+        context = prediction[:, self.depth_bins:].permute(0, 2, 3, 1).reshape(-1, self.channels)
+        sums = [context.new_zeros(1, self.channels)]
+        for index, (width, rows) in enumerate(self.buckets):
+            weights = torch.index_select(depth, 0, indices[2*index])
+            features = torch.index_select(context, 0, indices[2*index+1])
+            sums.append((features * weights[:, None]).reshape(rows, width, self.channels).sum(1))
+        ordered = torch.index_select(torch.cat(sums), 0, indices[-1])
+        bev = ordered.reshape(1, self.ny, self.nx, self.channels).permute(0, 3, 1, 2)
+        return self.head(self.encoder(bev))
+
+
+class Single(RuntimeDetectionDeployment):
+    def __init__(self, model, image_wh, buckets):
+        super().__init__(model, image_wh)
+        self.model.occ_branch = OnnxIndexedOcc(self.model.occ_branch, buckets)
+        for module in self.model.modules():
+            if isinstance(module, DeformableFeatureAggregation):
+                module.feature_sampling = optimized_boundary_sampling
+                module.multi_view_level_fusion = MethodType(optimized_rank_six_fusion, module)
+
+    def forward(self, img, projection_mat, *rest):
+        history, indices = rest[:6], rest[6:]
+        self.model.head.det_head.anchor_encoder.first = True
+        det, boxes, quality, occ, *cache = self.model.forward_export(
+            img, projection_mat, self.image_wh, indices, *history)
+        return det, boxes, quality, occ, *cache
+
+
+def export_s7_single(args):
+    import onnxruntime as ort
+    args.config = args.config or 'projects/configs/ep1/s7_det_occ_decoder4_fpn3_indexpool.py'
+    args.checkpoint = args.checkpoint or 'ckpt/s7.pth'
+    if args.frames < 2:
+        raise SystemExit('S7 export expects at least two frames')
+    buckets = json.loads(args.buckets.read_text()) if args.buckets else DEFAULT_BUCKETS
+    if not buckets or any(w <= 0 or r <= 0 or w*r > 65535 for w, r in buckets):
+        raise SystemExit('Each bucket requires positive dimensions and at most 65535 slots')
+    torch.set_num_threads(4)
+    cfg, model = load_model(args.config, args.checkpoint, device='cpu', export_checkpoint=True)
+    model.eval()
+    view = model.occ_branch.view_transform
+    if not isinstance(view, IndexedLSSViewTransform):
+        raise ValueError('Expected S7 IndexedLSSViewTransform')
+    dataset = build_dataset(cfg.data.val)
+    sample = sample_to_device(dataset, 0, -1)
+    prepared = make_export_inputs(model, sample)
+    frustum = view.frustum.numpy()
+    x, y, z = (view.grid_config[k] for k in ('x', 'y', 'z'))
+    geometry = dict(frustum=frustum,
+                    bounds=np.array([x[0], x[2], y[0], y[2], z[0], z[1]], np.float32),
+                    bev_shape=np.array([view.ny, view.nx]),
+                    prediction_shape=np.array([sample['img'].shape[1], view.num_depth + view.out_channels,
+                                               *frustum.shape[1:3]]))
+
+    def arguments(source):
+        indices = pack_indices(source[3].numpy(), geometry, buckets)
+        values = [source[0], source[1], *source[4:-1], source[-1].float()]
+        values.extend(torch.from_numpy(v) for v in indices.values())
+        return FRONT_INPUTS + list(indices), values
+
+    names, values = arguments(prepared)
+    outputs = OUTPUT_NAMES[:3] + ['occ_logits'] + OUTPUT_NAMES[4:]
+    wrapper = Single(model, prepared[2], buckets).eval()
+    root = Path(args.output or 'onnx/s7').resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / 's7.onnx'
+    with torch.no_grad():
+        export_module(wrapper, tuple(values), path, names, outputs)
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 4
+    options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    session = ort.InferenceSession(str(path), options, providers=['CPUExecutionProvider'])
+    if [entry.name for entry in session.get_inputs()] != names:
+        raise RuntimeError('Unexpected ONNX input order')
+    rows = []
+    report = [f'Checkpoint: {args.checkpoint}']
+    previous = cache = None
+    with torch.no_grad():
+        for index in range(args.frames):
+            data = sample_to_device(dataset, index, -1)
+            source = list(make_export_inputs(model, data))
+            if not torch.equal(source[2], prepared[2]):
+                raise ValueError('image_wh differs from the exported size')
+            meta = data['img_metas'][0]
+            if previous is not None:
+                dt = float(meta['timestamp'] - previous['timestamp'])
+                if history_is_valid(dt, previous['scene_token'], meta['scene_token']):
+                    source[4:7] = [torch.from_numpy(v) for v in cache]
+                    source[7] = torch.from_numpy(np.asarray(meta['T_global_inv'] @ previous['T_global'],
+                                                           dtype=np.float32)[None])
+                    source[8] = torch.tensor([dt])
+                    source[9] = torch.ones_like(source[9])
+            previous = meta
+            _, values = arguments(source)
+            arrays = [v.numpy() for v in values]
+            result = session.run(None, dict(zip(names, arrays)))
+            cache = result[4:]
+            expected = [v.numpy() for v in model.forward_export(*source)]
+            aligned = align_cache_rows(expected, result)
+            for name, a, b in zip(outputs, expected, aligned):
+                np.testing.assert_allclose(a, b, rtol=.003, atol=.003, err_msg=f'frame {index}: {name}')
+            occ_delta = abs(expected[3] - result[3])
+            disagree = expected[3].argmax(-1) != result[3].argmax(-1)
+            top = np.partition(expected[3], -2, axis=-1)[..., -2:]
+            assert np.all((top[..., 1] - top[..., 0])[disagree] <= 2 * occ_delta.max(-1)[disagree] + 1e-6)
+            row = (f'frame={index} history={source[9].item()} max_occ_logit_error={occ_delta.max():.8g} '
+                   f'category_changes={disagree.sum()}')
+            print(row, flush=True)
+            report.append(row)
+            rows.append(write_frame(root / 'calibration', index, names, arrays))
+    np.savez(root / 'host_geometry.npz', **geometry)
+    (root / 'buckets.json').write_text(json.dumps(buckets) + '\n')
+    (root / 'calibration/dataset.txt').write_text('\n'.join(rows) + '\n')
+    (root / 'validation.txt').write_text('\n'.join(report) + '\nvalidation_passed=True\n')
+
+
 def main():
-    import onnx
     import onnxruntime as ort
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--model', choices=('s1', 's6', 's7'), default=None,
+                        help='s7: one ONNX with runtime OCC indices; s1/s6: fixed or dynamic rig')
     parser.add_argument('--config', default=None)
     parser.add_argument('--checkpoint', default=None)
     parser.add_argument('--calibration-mode', choices=('dynamic', 'fixed'), default='dynamic')
     parser.add_argument('--calibration', help='npz with projection_mat, image_wh, occ_img2ego')
     parser.add_argument('--sample-index', type=int, default=0)
-    parser.add_argument('--output', help='Defaults to onnx/<checkpoint stem>/<stem>[_fixed].onnx')
+    parser.add_argument('--output', help='S1/S6: ONNX file path; S7: output directory (default onnx/s7)')
+    parser.add_argument('--frames', type=int, default=4, help='S7 validation/calibration frames')
+    parser.add_argument('--buckets', type=Path, help='S7 optional JSON list of [width, row capacity] pairs')
     parser.add_argument('--verbose-warnings', action='store_true', help='Print each export warning as well as recording it')
     parser.add_argument('--check-only', action='store_true', help='Validate an existing ONNX without exporting again')
     parser.add_argument('--no-simplify', dest='simplify', action='store_false',
                         help='Disable default onnxsim simplification for debugging')
     args = parser.parse_args()
+    if args.model == 's7':
+        return export_s7_single(args)
+
     args.checkpoint = args.checkpoint or 'ckpt/s6.pth'
     stem = Path(args.checkpoint).stem
     if args.config is None:

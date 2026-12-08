@@ -164,7 +164,7 @@ bash 03_omg.sh
 
 默认导出参数即为上述S6配置、checkpoint和路径，以后换权重用 `--checkpoint`、换输出用 `--output`。保留参数 `--no-simplify` 用于排查，默认onnxsim简化；`--check-only`只复核已有图。输出ONNX、匹配的calibration.npz和validation.txt；不再生成临时JSON报告。
 
-**接口变化**：ONNX输入是 `img, projection_mat, occ_ego2img, history_feature, history_anchor, history_confidence, history_transform, time_interval, history_valid`。两个投影均为每帧真实输入，image_wh固定。OCC改为ego→image的正向矩阵；原数据的image→ego矩阵由 `tools.ep1_common.occ_forward_projection` 在输入准备阶段转换，运算与训练FP32公式一致。`tools/onnx_stage1.py`验证/可视化及 `tools/export_ep_geometry.py`已支持新接口。不要将旧occ_img2ego原值或检测的projection_mat直接填到occ_ego2img输入。无需重新训练就能使用这个部署接口。
+**接口变化**：ONNX输入是 `img, projection_mat, occ_ego2img, history_feature, history_anchor, history_confidence, history_transform, time_interval, history_valid`。两个投影均为每帧真实输入，image_wh固定。OCC改为ego→image的正向矩阵；原数据的image→ego矩阵由 `tools.ep1_common.occ_forward_projection` 在输入准备阶段转换，运算与训练FP32公式一致。`tools/onnx_stage1.py`验证/可视化及 `tools/prepare_runtime_inputs.py geometry`已支持新接口。不要将旧occ_img2ego原值或检测的projection_mat直接填到occ_ego2img输入。无需重新训练就能使用这个部署接口。
 
 导出比较覆盖首帧、历史、重置和不同标定；第二样本1个体素类别变化，前两类logit分差约4.77e-7、最大logit误差约9.92e-5，报告会记录而不隐藏。要求logits继续满足3e-3原容差，并限制类别翻转处的logit分差。部署图改写的四帧OCC logits误差为0，检测/缓存最大误差约1.42e-4。
 
