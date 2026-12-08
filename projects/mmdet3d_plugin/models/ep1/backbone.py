@@ -48,6 +48,9 @@ class _SDKBlock(nn.Module):
 class EfficientNetB0NoSE(BaseModule):
     out_channels = (24, 40, 112, 1280)
     strides = (4, 8, 16, 32)
+    spec = [(16, 1, 3, 1, 1), (24, 2, 3, 2, 6), (40, 2, 5, 2, 6),
+            (80, 3, 3, 2, 6), (112, 3, 5, 1, 6),
+            (192, 4, 5, 2, 6), (320, 1, 3, 1, 6)]
 
     def __init__(self, pretrained=None, norm_eval=True, with_cp=False):
         super().__init__()
@@ -58,10 +61,7 @@ class EfficientNetB0NoSE(BaseModule):
         self.bn1 = nn.BatchNorm2d(32)
         self.act = nn.ReLU6(inplace=False)
         in_channels = 32
-        spec = [(16, 1, 3, 1, 1), (24, 2, 3, 2, 6), (40, 2, 5, 2, 6),
-                (80, 3, 3, 2, 6), (112, 3, 5, 1, 6),
-                (192, 4, 5, 2, 6), (320, 1, 3, 1, 6)]
-        for stage, (out, repeat, kernel, stride, expansion) in enumerate(spec):
+        for stage, (out, repeat, kernel, stride, expansion) in enumerate(self.spec):
             blocks = []
             for index in range(repeat):
                 blocks.append(_SDKBlock(in_channels, out, kernel,
@@ -102,3 +102,17 @@ class EfficientNetB0NoSE(BaseModule):
                 if isinstance(module, nn.modules.batchnorm._BatchNorm):
                     module.eval()
         return self
+
+
+@BACKBONES.register_module()
+class EfficientNetB0NoSELite(EfficientNetB0NoSE):
+    """Depth-reduced B0-noSE: stages 3/4/5 use 2/2/3 blocks instead of 3/3/4.
+
+    Output channels and strides are unchanged, so FPN/OCC neck definitions do
+    not need to change. This is an experimental backbone; validate accuracy
+    before using it as a replacement for the original B0.
+    """
+
+    spec = [(16, 1, 3, 1, 1), (24, 2, 3, 2, 6), (40, 2, 5, 2, 6),
+            (80, 2, 3, 2, 6), (112, 2, 5, 1, 6),
+            (192, 3, 5, 2, 6), (320, 1, 3, 1, 6)]
