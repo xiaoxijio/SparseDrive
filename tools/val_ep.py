@@ -1,4 +1,4 @@
-"""Evaluate .onnx or .pth detection mAP/NDS and camera-visible Occ3D mIoU."""
+"""Evaluate a .pth checkpoint for detection mAP/NDS and camera-visible Occ3D mIoU."""
 from pathlib import Path
 import numpy as np
 import mmcv
@@ -85,7 +85,7 @@ class PthRunner:
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('model', help='ONNX model or PyTorch checkpoint; suffix selects backend')
-    p.add_argument('--config', required=True, help='Matching architecture config (S1-S5 or Q1/Q2)')
+    p.add_argument('--config', required=True, help='Matching architecture config (S1-S5/S7 or Q1/Q2/Q5)')
     p.add_argument('--output', dest='out_dir', help='Default: val/<model stem>_<backend>')
     p.add_argument('--data-root', default='data/nuscenes')
     p.add_argument('--device', choices=['auto','cuda','cpu'], default='auto')
@@ -93,18 +93,13 @@ def main():
     p.add_argument('--max-frames', type=int, help='Smoke test only; skips official detection metrics')
     args=p.parse_args()
     suffix=Path(args.model).suffix.lower()
-    if suffix not in ('.onnx','.pth'): p.error('Expected .onnx or .pth')
+    if suffix != '.pth': p.error('Expected a .pth checkpoint; ONNX evaluation was removed with the S1/S6 NPU export')
     if not Path(args.model).is_file(): p.error('Model file does not exist')
     if args.threads<1 or (args.max_frames is not None and args.max_frames<1): p.error('threads/max-frames must be positive')
     backend=suffix[1:]
     if args.out_dir is None: args.out_dir='val/'+Path(args.model).stem+'_'+backend
     out=Path(args.out_dir);out.mkdir(parents=True,exist_ok=True)
-    if backend=='onnx':
-        from tools.onnx_stage1 import Runner
-        args.onnx=args.model
-        runner=Runner(args)
-    else:
-        runner=PthRunner(args)
+    runner=PthRunner(args)
     ds=runner.dataset;results=[];confusion=np.zeros((18,18),np.int64)
     count=min(args.max_frames,len(ds)) if args.max_frames else len(ds)
     if count<1: p.error('Need at least one frame')

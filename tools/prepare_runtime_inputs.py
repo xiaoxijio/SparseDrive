@@ -74,7 +74,7 @@ def geometry_main(args):
     from mmcv import Config
     from mmdet.datasets import build_dataset
     from tqdm import tqdm
-    from tools.ep1_common import sample_to_device, occ_forward_projection
+    from tools.ep1_common import sample_to_device
 
     torch.set_num_threads(2)
     cfg = Config.fromfile(args.config)
@@ -100,7 +100,6 @@ def geometry_main(args):
         np.savez(out / file,
                  projection_mat=data['projection_mat'].numpy(),
                  occ_img2ego=data['occ_img2ego'].numpy(),
-                 occ_ego2img=occ_forward_projection(data['occ_img2ego']).numpy(),
                  image_wh=data['image_wh'].numpy(),
                  history_transform=np.asarray(transform, np.float32)[None],
                  time_interval=np.array([dt if valid else .5], np.float32),

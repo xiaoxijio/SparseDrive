@@ -6,7 +6,6 @@ from .detector import SparseDriveDetOcc
 
 __all__ = [
     'EfficientNetB0NoSE', 'PaddedInstanceBank', 'PaddedSparse4DHead',
-    'FlashOccBranch', 'OccImageNeck', 'SparseDriveDetOcc', 'FastBEVOccBranch',
+    'FlashOccBranch', 'OccImageNeck', 'SparseDriveDetOcc',
 ]
 
-from .fastbev import FastBEVOccBranch

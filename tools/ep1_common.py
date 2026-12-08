@@ -1,4 +1,4 @@
-"""Shared setup for EP1 ONNX export."""
+"""Shared setup for the S7 ONNX export."""
 import logging
 import torch
 from mmcv import Config
@@ -8,13 +8,6 @@ from mmcv.utils import get_logger
 from mmdet.datasets import build_dataset
 from mmdet.models import build_detector
 import projects.mmdet3d_plugin  # noqa: F401 - register project modules
-
-
-INPUT_NAMES = ['img', 'projection_mat', 'image_wh', 'occ_img2ego',
-               'history_feature', 'history_anchor', 'history_confidence',
-               'history_transform', 'time_interval', 'history_valid']
-OUTPUT_NAMES = ['det_logits', 'det_boxes', 'det_quality', 'occ_logits',
-                'next_history_feature', 'next_history_anchor', 'next_history_confidence']
 
 
 def load_export_checkpoint(model, checkpoint):
@@ -52,8 +45,6 @@ def load_model(config_path, checkpoint=None, device='cuda:0', export_checkpoint=
     model = build_detector(cfg.model)
     model.init_weights()
     if initialization:
-        # A combined S1 initialization and a trained S1 checkpoint both contain
-        # the complete architecture. Never partially accept an old stage1 model.
         if export_checkpoint:
             load_export_checkpoint(model, initialization)
         else:
@@ -77,24 +68,3 @@ def make_export_inputs(model, data):
             torch.eye(4, device=img.device, dtype=img.dtype)[None].expand(b, -1, -1),
             img.new_full((b,), 0.5),
             torch.zeros(b, dtype=torch.bool, device=img.device))
-
-
-class ExportWrapper(torch.nn.Module):
-    def __init__(self, model):
-        super().__init__()
-        self.model = model
-
-    def forward(self, *inputs):
-        return self.model.forward_export(*inputs)
-
-
-def occ_forward_projection(img2ego):
-    """Host FP32 calibration preparation matching the trained S6 arithmetic."""
-    from projects.mmdet3d_plugin.models.ep1.fastbev import affine_inverse
-    with torch.no_grad():
-        projection = torch.zeros_like(img2ego, dtype=torch.float32)
-        projection[..., :3, :] = affine_inverse(img2ego.float())
-        projection[..., 3, 3] = 1
-    if not torch.isfinite(projection).all():
-        raise ValueError('OCC calibration must be invertible and finite')
-    return projection

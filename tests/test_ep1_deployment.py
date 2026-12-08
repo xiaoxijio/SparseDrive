@@ -4,8 +4,7 @@ import torch
 from torch import nn
 from projects.mmdet3d_plugin.models.ep1.deployment import (
     single_temporal_attention, numeric_boundary_sampling, rank_six_fusion,
-    FixedRigPool, history_is_valid, CachedInitialEncoder)
-from projects.mmdet3d_plugin.models.ep1.flashocc import LSSViewTransform
+    history_is_valid, CachedInitialEncoder)
 from projects.mmdet3d_plugin.models.blocks import DeformableFeatureAggregation
 from projects.mmdet3d_plugin.models.ep1.temporal import PaddedSparse4DHead
 from projects.mmdet3d_plugin.models.attention import MultiheadFlashAttention
@@ -32,23 +31,6 @@ class DeploymentChecks(unittest.TestCase):
             a = torch.autograd.grad(actual.square().sum(),variables,retain_graph=True)
             b = torch.autograd.grad(expected.square().sum(),variables,retain_graph=True)
             for x,y in zip(a,b):torch.testing.assert_close(x,y,rtol=1e-4,atol=1e-5)
-
-    def test_fixed_pool_matches_scatter_with_duplicate_rays_and_gradients(self):
-        torch.manual_seed(1)
-        original = LSSViewTransform(3,4,
-            dict(x=[-2,2,1],y=[-2,2,1],z=[0,4,4],depth=[1,4,1]),input_size=(32,32))
-        matrix = torch.eye(4)[None,None].repeat(1,3,1,1)
-        matrix[...,0,0] = matrix[...,1,1] = .02
-        matrix[:,1,0,3] = -.5
-        fixed = FixedRigPool(original,matrix)
-        feature = torch.randn(3,3,2,2,requires_grad=True)
-        expected = original(feature,matrix);actual = fixed(feature,matrix)
-        torch.testing.assert_close(actual,expected,rtol=1e-5,atol=1e-6)
-        variables = [feature,original.depth_net.weight]
-        a = torch.autograd.grad(actual.square().sum(),variables,retain_graph=True)
-        b = torch.autograd.grad(expected.square().sum(),variables)
-        for x,y in zip(a,b):torch.testing.assert_close(x,y,rtol=1e-4,atol=1e-5)
-        self.assertEqual(len(fixed.voxel_indices.unique()),len(fixed.voxel_indices))
 
     def test_numeric_border_and_rank_six_fusion_match_original(self):
         torch.manual_seed(3)

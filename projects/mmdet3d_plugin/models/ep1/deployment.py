@@ -1,4 +1,4 @@
-"""Fixed-rig NPU export adapter. No changes to the training model or weights."""
+"""S7 single-ONNX export adapter. No changes to the training model or weights."""
 import copy
 from types import MethodType
 import numpy as np
@@ -10,7 +10,7 @@ from ..detection3d.detection3d_head import Sparse4DHead
 
 INPUT_NAMES = ['img', 'history_feature', 'history_anchor', 'history_confidence',
                'history_transform', 'time_interval', 'history_valid']
-OUTPUT_NAMES = ['det_logits', 'det_boxes', 'det_quality', 'occ_classes',
+OUTPUT_NAMES = ['det_logits', 'det_boxes', 'det_quality', 'occ_logits',
                 'next_history_feature', 'next_history_anchor', 'next_history_confidence']
 
 
@@ -96,68 +96,6 @@ def rank_six_fusion(self, features, weights):
     return weighted.sum(1).sum(1).reshape(b, q, points, self.embed_dims)
 
 
-class FixedRigPool(nn.Module):
-    """Precomputed ragged voxel sums: Gather/ReduceSum + unique ScatterND.
-
-    Buckets padded to powers of two avoid a huge dense max-rays-per-voxel table.
-    Each output index is unique; ScatterND performs assignment, never accumulation.
-    """
-    def __init__(self, original, img2ego):
-        super().__init__()
-        self.depth_net = original.depth_net
-        self.num_depth = original.num_depth
-        self.out_channels = original.out_channels
-        self.nx, self.ny = original.nx, original.ny
-        with torch.no_grad():
-            matrix = img2ego.detach().cpu()
-            frustum = original.frustum.detach().cpu()
-            points = (matrix[:, :, None, None, None, :3, :] @ frustum[None, None, ..., None]).squeeze(-1)
-            xcfg, ycfg, zcfg = [original.grid_config[k] for k in ('x', 'y', 'z')]
-            x = torch.floor((points[..., 0] - xcfg[0]) / xcfg[2]).long()
-            y = torch.floor((points[..., 1] - ycfg[0]) / ycfg[2]).long()
-            valid = ((x >= 0) & (x < self.nx) & (y >= 0) & (y < self.ny)
-                     & (points[..., 2] >= zcfg[0]) & (points[..., 2] < zcfg[1]))
-            _, cams, depth, h, w = x.shape
-            rd = torch.arange(x.numel()).reshape_as(x)[valid].numpy()
-            rf = torch.arange(cams * h * w).reshape(1, cams, 1, h, w).expand_as(x)[valid].numpy()
-            rb = (y * self.nx + x)[valid].numpy()
-            order = np.argsort(rb, kind='stable')
-            rb, rd, rf = rb[order], rd[order], rf[order]
-            voxels, starts, counts = np.unique(rb, return_index=True, return_counts=True)
-            self.bucket_names = []
-            output_indices = []
-            sizes = sorted(set(1 << (int(c) - 1).bit_length() for c in counts))
-            for width in sizes:
-                select = np.flatnonzero(np.array([1 << (int(c) - 1).bit_length() for c in counts]) == width)
-                dindex = np.full((len(select), width), cams * depth * h * w, dtype=np.int64)
-                findex = np.zeros_like(dindex)
-                for row, group in enumerate(select):
-                    start, count = starts[group], counts[group]
-                    dindex[row, :count] = rd[start:start + count]
-                    findex[row, :count] = rf[start:start + count]
-                name = 'bucket_' + str(width)
-                self.register_buffer(name + '_depth', torch.from_numpy(dindex))
-                self.register_buffer(name + '_feature', torch.from_numpy(findex))
-                self.bucket_names.append(name)
-                output_indices.extend(voxels[select].tolist())
-            self.register_buffer('voxel_indices', torch.tensor(output_indices, dtype=torch.long))
-
-    def forward(self, feature, img2ego=None):
-        prediction = self.depth_net(feature.float())
-        depth = prediction[:, :self.num_depth].softmax(1).reshape(-1)
-        depth = torch.cat([depth, depth.new_zeros(1)])
-        context = prediction[:, self.num_depth:].permute(0, 2, 3, 1).reshape(-1, self.out_channels)
-        sums = []
-        for name in self.bucket_names:
-            d = depth[getattr(self, name + '_depth')]
-            f = context[getattr(self, name + '_feature')]
-            sums.append((d[..., None] * f).sum(1))
-        values = torch.cat(sums, 0) if sums else context[:0]
-        bev = feature.new_zeros(self.ny * self.nx, self.out_channels)
-        bev = bev.index_put((self.voxel_indices,), values, accumulate=False)
-        return bev.reshape(1, self.ny, self.nx, self.out_channels).permute(0, 3, 1, 2)
-
-
 class CachedInitialEncoder(nn.Module):
     """First encoder call receives the checkpoint's fixed initial anchors."""
     def __init__(self, original, initial_anchor):
@@ -174,58 +112,6 @@ class CachedInitialEncoder(nn.Module):
         return self.original(anchor)
 
 
-class CachedCameraEncoder(nn.Module):
-    def __init__(self, original, projection):
-        super().__init__()
-        with torch.no_grad():
-            self.register_buffer('embedding', original(projection[:, :, :3].reshape(1, projection.shape[1], -1)).detach())
-
-    def forward(self, projection):
-        return self.embedding
-
-
-class FixedRigDeployment(nn.Module):
-    def __init__(self, model, projection_mat, image_wh, occ_img2ego):
-        super().__init__()
-        self.model = copy.deepcopy(model).eval()
-        self.register_buffer('projection_mat', projection_mat.detach().clone())
-        self.register_buffer('image_wh', image_wh.detach().clone())
-        self.register_buffer('occ_img2ego', occ_img2ego.detach().clone())
-        if projection_mat.shape[0] != 1:
-            raise ValueError('Fixed-rig export currently supports batch 1')
-        head = self.model.head.det_head
-        if not head.decouple_attn:
-            raise ValueError('S1 deployment adapter requires decoupled attention')
-        head.anchor_encoder = CachedInitialEncoder(head.anchor_encoder, head.instance_bank.anchor[None])
-        head.graph_model = MethodType(single_temporal_attention, head)
-        head.instance_bank.get = MethodType(deployment_bank_get, head.instance_bank)
-        for module in self.model.modules():
-            if isinstance(module, DeformableFeatureAggregation):
-                if module.camera_encoder is not None:
-                    module.camera_encoder = CachedCameraEncoder(module.camera_encoder, projection_mat)
-                module.feature_sampling = numeric_boundary_sampling
-                module.multi_view_level_fusion = MethodType(rank_six_fusion, module)
-        if not hasattr(self.model.occ_branch.view_transform, 'depth_net'):
-            raise ValueError('S6 FastBEV uses tools/export_ep1_npu.py for fixed or dynamic export')
-        pool = FixedRigPool(self.model.occ_branch.view_transform, occ_img2ego)
-        self.model.occ_branch.view_transform = pool.to(projection_mat.device)
-        self.eval()
-
-    def forward(self, img, history_feature, history_anchor, history_confidence,
-                history_transform, time_interval, history_valid):
-        if self.training:
-            raise RuntimeError('FixedRigDeployment is inference-only; train the original S1 model')
-        self.model.head.det_head.anchor_encoder.first = True
-        outputs = self.model.forward_export(img, self.projection_mat, self.image_wh,
-            self.occ_img2ego, history_feature, history_anchor, history_confidence,
-            history_transform, time_interval, history_valid)
-        # Int32 is more portable for OMG than int64; no logits leave this graph.
-        return outputs[:3] + (outputs[3].argmax(-1).to(torch.int32),) + outputs[4:]
-
-
-DYNAMIC_INPUT_NAMES = ['img', 'projection_mat', 'occ_ego2img'] + INPUT_NAMES[1:]
-
-
 class RuntimeDetectionDeployment(nn.Module):
     """Common runtime projection and history adapter."""
     def __init__(self, model, image_wh):
@@ -240,22 +126,3 @@ class RuntimeDetectionDeployment(nn.Module):
             if isinstance(module, DeformableFeatureAggregation):
                 module.feature_sampling = numeric_boundary_sampling
                 module.multi_view_level_fusion = MethodType(rank_six_fusion, module)
-
-class DynamicRigDeployment(RuntimeDetectionDeployment):
-    """S6 runtime camera geometry; only image dimensions are fixed."""
-    def __init__(self, model, image_wh):
-        super().__init__(model, image_wh)
-        from .fastbev import FastBEVViewTransform
-        if not isinstance(self.model.occ_branch.view_transform, FastBEVViewTransform):
-            raise ValueError('Dynamic LQ560 export now supports S6 FastBEV only')
-        view = self.model.occ_branch.view_transform
-        view.forward = MethodType(FastBEVViewTransform.forward_projected, view)
-
-    def forward(self, img, projection_mat, occ_ego2img, history_feature,
-                history_anchor, history_confidence, history_transform,
-                time_interval, history_valid):
-        self.model.head.det_head.anchor_encoder.first = True
-        outputs = self.model.forward_export(img, projection_mat, self.image_wh,
-            occ_ego2img, history_feature, history_anchor, history_confidence,
-            history_transform, time_interval, history_valid)
-        return outputs[:3] + (outputs[3].argmax(-1).to(torch.int32),) + outputs[4:]

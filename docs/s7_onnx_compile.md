@@ -99,11 +99,10 @@ grid = points - 1                               # no separate *2 Mul
 
 ### 4.1 `tools/export_ep1_npu.py`
 
-现在 S1、S6、S7 共用同一个导出入口：
+S7 是唯一导出分支，`--model s7` 保留为兼容参数：
 
-- `--model s1` / `--model s6`：原来的固定/动态标定导出；
-- `--model s7`：本次的单 ONNX，构建 S7 模型、读取 `occ_img2ego`、用 `pack_indices` 生成 4 帧校准索引；
-- S7 分支在同一个文件里定义 `Single`、`OnnxIndexedOcc`、`optimized_boundary_sampling`、`optimized_rank_six_fusion`、`export_module`、`write_frame`；
+- 构建 S7 模型、读取 `occ_img2ego`、用 `pack_indices` 生成 4 帧校准索引；
+- `Single`、`OnnxIndexedOcc`、`optimized_boundary_sampling`、`optimized_rank_six_fusion`、`export_module`、`write_frame` 都在这一个文件里；
 - 输出 `s7.onnx`、`calibration/`、`host_geometry.npz`、`buckets.json`、`validation.txt`。
 
 S7 相关函数：
@@ -131,16 +130,7 @@ python tools/prepare_runtime_inputs.py s7-indices \
 
 ### 4.3 `Compilation/app/sparse/prepare_lq560.py`
 
-旧流程会对所有图调用 `move_sampling_mask`。新单 ONNX 没有 `sampling_layout_*` 节点，且它的 `Mul_3` 是透视乘法，不是旧 mask；强制匹配会误改/报错。因此改为：
-
-```python
-if any('sampling_layout_' in n.name for n in m.graph.node):
-    m, masks = move_sampling_mask(m)
-else:
-    masks = []
-```
-
-旧 S6 图的 `sampling_layout_*` 仍走原逻辑，行为不变。
+S7 单图只做通用编译改写：高维广播下降、数值比较掩码、几何张量 FP16 选择，然后做四帧 ORT 对比。S6 的 `move_sampling_mask` 和 `avoid_qat_pattern` 已随 S6 适配删除，不再出现在 S7 流程里。改写函数放在 `graph_rewrites.py`（由 `s6_graph.py` 重命名）。
 
 ---
 
@@ -237,8 +227,8 @@ validation_passed=True
 
 ```bash
 cd /home/fjm/tong/Compilation/app/sparse
-export S6_VARIANT=s7
-export S6_CALIBRATION_DIR=/home/fjm/tong/SparseDrive/onnx/s7/calibration
+export EP1_VARIANT=s7
+export EP1_CALIBRATION_DIR=/home/fjm/tong/SparseDrive/onnx/s7/calibration
 
 bash 00_init.sh /home/fjm/tong/SparseDrive/onnx/s7/s7.onnx
 bash 02_preprocess.sh
@@ -247,7 +237,7 @@ bash 03_omg.sh
 
 说明：
 
-- `S6_VARIANT` / `S6_CALIBRATION_DIR` 是编译目录沿用的变量名，和模型是不是 S6 无关。
+- `EP1_VARIANT` / `EP1_CALIBRATION_DIR` / `EP1_RUN_DIR` 分别是模型名、校准输入目录和当前编译批次目录。
 - `00_init.sh` 通过输入中的 `coors_bev` 识别单 ONNX，生成 25 个 `Binary/FP32` 输入定义。
 - 本流程不需要 `01_check.sh`；`02_preprocess.sh` 内含改写后的 SDK 算子检查。
 - `00_init.sh` 生成的 `input_cfg.yml` 指向 `dataset.txt`，而 `dataset.txt` 里是导出时写下的绝对 `.bin` 路径。**不要移动 `onnx/s7` 目录**；如果移动了，必须同步修正 `dataset.txt` 里的绝对路径。
@@ -261,7 +251,7 @@ bash 03_omg.sh
 `02_preprocess.sh` 的改写校验：
 
 ```text
-S6 compiler rewrites: masks=0, Clip-to-MinMax=0, numeric masks=8, FP16 geometry tensors=202
+S7 compiler rewrites: numeric masks=8, FP16 geometry tensors=202
 frame=0000 max_output_error=7.9154968e-05
 frame=0001 max_output_error=4.6789646e-05
 frame=0002 max_output_error=8.9645386e-05
@@ -271,15 +261,15 @@ frame=0003 max_output_error=7.3075294e-05
 实际 ORTM：
 
 ```text
-results/s7/20261208T052502Z_pfxbr0/s7.ortm
+results/s7/20261208T083822Z_42tsFq/s7.ortm
 81,877,174 字节
-SHA256 db4f4495555e4e0d34207b038801a115faf8e8ef870f13e5ce780e80f73e399b
+SHA256 b69ca9fd2747411113f83256b3f5116e6f43253555a108bbc1b03875cbf413d1
 ```
 
 快捷链接：
 
 ```text
-models/s7.ortm -> ../results/s7/20261208T052502Z_pfxbr0/s7.ortm
+models/s7.ortm -> ../results/s7/20261208T083822Z_42tsFq/s7.ortm
 ```
 
 ---
@@ -299,7 +289,7 @@ bash 05_inference.sh models/s7.ortm
 本次性能报告：
 
 ```text
-results/s7/20261208T053350Z_perf_po5nzqu_/summary.txt
+results/s7/20261208T084605Z_perf_4_2ei8d6/summary.txt
 ```
 
 新整图 profile 的主要变化：
@@ -346,15 +336,18 @@ python tools/prepare_runtime_inputs.py s7-indices \
 
 已删除：
 
+- S6/FastBEV 代码、配置、Q3/Q4 配置、测试和文档；S6 的 ONNX/ORTM/val 产物；
+- S1 固定标定 NPU 导出适配及其文档/验证脚本；
 - 两段式 `s7_front` / `s7_occ` 的导出代码、ORTM、结果目录和 symlink；
 - 旧 `s7_single` / `s8_single` 的 ONNX、ORTM、结果目录、文档和脚本；
 - 合并/删除的独立小文件：`tools/export_s7_npu.py`、`tools/s7_occ_pool.py`、`tools/export_s7_single.py`、`tools/export_s7.py`、`tools/s7_export_common.py`、`tools/s6_sampling_layout.py`、`tools/s7_runtime_indices.py`、`tools/export_ep_geometry.py`。
 
 保留：
 
-- `tools/export_ep1_npu.py`（S1/S6/S7 统一导出；S7 用 `--model s7`）
+- `tools/export_ep1_npu.py`（S7 单 ONNX 导出）
 - `tools/prepare_runtime_inputs.py`（`geometry` 和 `s7-indices` 两个子命令）
-- `Compilation/app/sparse/prepare_lq560.py`（无 `sampling_layout_` 时跳过旧 mask pass）
+- `Compilation/app/sparse/prepare_lq560.py`（S7 通用改写和四帧 ORT 对比）
+- `Compilation/app/sparse/graph_rewrites.py`（原 `s6_graph.py`，只保留 S7 需要的通用改写）
 
 ---
 
@@ -381,8 +374,8 @@ cat onnx/s7/validation.txt
 
 # 编译
 cd /home/fjm/tong/Compilation/app/sparse
-export S6_VARIANT=s7
-export S6_CALIBRATION_DIR=/home/fjm/tong/SparseDrive/onnx/s7/calibration
+export EP1_VARIANT=s7
+export EP1_CALIBRATION_DIR=/home/fjm/tong/SparseDrive/onnx/s7/calibration
 bash 00_init.sh /home/fjm/tong/SparseDrive/onnx/s7/s7.onnx
 bash 02_preprocess.sh
 bash 03_omg.sh
