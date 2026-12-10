@@ -52,8 +52,10 @@ def single_temporal_attention(self, index, query, key=None, value=None,
     hv = self.fc_before(value)
     pad = q.shape[1] - hk.shape[1]
     hk, hv = F.pad(hk, (0, 0, 0, pad)), F.pad(hv, (0, 0, 0, pad))
-    valid = self.instance_bank.mask[:, None, None]
-    k, v = torch.where(valid, hk, q), torch.where(valid, hv, q)
+    # Arithmetic selection avoids the NPU Select path. The mask is 0/1, so
+    # this is exactly the same choice as torch.where for finite tensors.
+    valid = self.instance_bank.mask.to(hk.dtype)[:, None, None]
+    k, v = hk * valid + q * (1 - valid), hv * valid + q * (1 - valid)
     weights = mha.in_proj_weight.chunk(3)
     biases = (None, None, None) if mha.in_proj_bias is None else mha.in_proj_bias.chunk(3)
     q, k, v = [F.linear(x, w, bias) for x, w, bias in zip((q, k, v), weights, biases)]
@@ -64,8 +66,9 @@ def single_temporal_attention(self, index, query, key=None, value=None,
     # Only the first T history keys are valid. First frames use all Q current keys.
     keep = torch.cat([query.new_ones(b, key.shape[1]),
                       (1. - self.instance_bank.mask.to(query.dtype))[:, None].expand(b, pad)], 1)
-    scores = torch.where(keep[:, None, None, :] > .5, scores,
-                          torch.full_like(scores, float('-inf')))
+    # A finite negative sentinel has the same softmax behavior as -inf here,
+    # but keeps the graph on Mul/Add instead of Select.
+    scores = scores * keep[:, None, None, :] + (keep[:, None, None, :] - 1) * 1e4
     context = (scores.softmax(-1) @ v).transpose(1, 2).reshape(b, nq, channels)
     result = torch.cat([query, query_pos], -1) + mha.out_proj(context)
     return self.fc_after(result)

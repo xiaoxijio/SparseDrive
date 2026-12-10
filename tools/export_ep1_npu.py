@@ -23,8 +23,8 @@ from tools.prepare_runtime_inputs import pack_indices
 warnings.filterwarnings("ignore", message=r"On January 1, 2023, MMCV will release.*", category=UserWarning)
 
 FRONT_INPUTS = ['img', 'projection_mat'] + INPUT_NAMES[1:]
-DEFAULT_BUCKETS = [(8, 3600), (16, 3000), (32, 800), (64, 320), (128, 112),
-                   (256, 40), (512, 8), (1024, 2)]
+DEFAULT_BUCKETS = [(8, 2550), (16, 2820), (32, 700), (64, 240),
+                   (128, 90), (256, 24), (512, 2)]
 
 
 def align_cache_rows(expected, actual):
@@ -137,11 +137,46 @@ def write_frame(root, frame, names, arrays):
     return ' '.join(paths)
 
 
+class LabelOccHead(nn.Module):
+    """Export-only channel-first OCC head: 1x1 Conv + in-graph ArgMax.
+
+    The training head uses Linear on [B,X,Y,C], which forces a 128-channel
+    NCHW->NHWC transpose.  A 1x1 Conv keeps NCHW and produces labels directly,
+    matching the StreamPETR OCC deployment layout.
+    """
+    def __init__(self, head):
+        super().__init__()
+        self.final_conv = head.final_conv
+        fc0, fc1 = head.predicter[0], head.predicter[2]
+        self.conv0 = nn.Conv2d(fc0.in_features, fc0.out_features, 1, bias=True)
+        self.conv1 = nn.Conv2d(fc1.in_features, fc1.out_features, 1, bias=True)
+        with torch.no_grad():
+            self.conv0.weight.copy_(fc0.weight[:, :, None, None])
+            self.conv0.bias.copy_(fc0.bias)
+            self.conv1.weight.copy_(fc1.weight[:, :, None, None])
+            self.conv1.bias.copy_(fc1.bias)
+        self.depth_bins = head.Dz
+        self.num_classes = head.num_classes
+
+    def forward(self, x):
+        x = self.final_conv(x)
+        x = self.conv0(x)
+        x = F.softplus(x)
+        x = self.conv1(x)
+        batch, channels, height, width = x.shape
+        if channels != self.depth_bins * self.num_classes:
+            raise ValueError('Unexpected OCC head channels: %d' % channels)
+        # Training order is [B,X,Y,Dz,C]; channel-first is [B,Dz,C,Y,X].
+        x = x.reshape(batch, self.depth_bins, self.num_classes, height, width)
+        return x.argmax(2).to(torch.int32)
+
+
 class OnnxIndexedOcc(nn.Module):
-    def __init__(self, branch, buckets):
+    def __init__(self, branch, buckets, label=False):
         super().__init__()
         view = branch.view_transform
-        self.depth_net, self.encoder, self.head = view.depth_net, branch.bev_encoder, branch.occ_head
+        self.depth_net, self.encoder = view.depth_net, branch.bev_encoder
+        self.head = LabelOccHead(branch.occ_head) if label else branch.occ_head
         self.depth_bins, self.channels = view.num_depth, view.out_channels
         self.ny, self.nx = view.ny, view.nx
         self.buckets = buckets
@@ -162,9 +197,9 @@ class OnnxIndexedOcc(nn.Module):
 
 
 class Single(RuntimeDetectionDeployment):
-    def __init__(self, model, image_wh, buckets):
+    def __init__(self, model, image_wh, buckets, label=False):
         super().__init__(model, image_wh)
-        self.model.occ_branch = OnnxIndexedOcc(self.model.occ_branch, buckets)
+        self.model.occ_branch = OnnxIndexedOcc(self.model.occ_branch, buckets, label=label)
         for module in self.model.modules():
             if isinstance(module, DeformableFeatureAggregation):
                 module.feature_sampling = optimized_boundary_sampling
@@ -211,11 +246,13 @@ def export_s7_single(args):
         return FRONT_INPUTS + list(indices), values
 
     names, values = arguments(prepared)
-    outputs = OUTPUT_NAMES
-    wrapper = Single(model, prepared[2], buckets).eval()
+    label_output = args.occ_output == 'label'
+    outputs = (OUTPUT_NAMES[:3] + ['occ_label'] + OUTPUT_NAMES[4:]
+               if label_output else OUTPUT_NAMES)
+    wrapper = Single(model, prepared[2], buckets, label=label_output).eval()
     root = Path(args.output or 'onnx/s7').resolve()
     root.mkdir(parents=True, exist_ok=True)
-    path = root / 's7.onnx'
+    path = root / f'{root.name}.onnx'
     with torch.no_grad():
         export_module(wrapper, tuple(values), path, names, outputs)
     options = ort.SessionOptions()
@@ -247,16 +284,36 @@ def export_s7_single(args):
             arrays = [v.numpy() for v in values]
             result = session.run(None, dict(zip(names, arrays)))
             cache = result[4:]
-            expected = [v.numpy() for v in model.forward_export(*source)]
+            expected_raw = [v.numpy() for v in model.forward_export(*source)]
+            expected = list(expected_raw)
+            if label_output:
+                logits = expected_raw[3]
+                expected[3] = logits.argmax(-1).transpose(0, 3, 2, 1).astype(np.int32)
             aligned = align_cache_rows(expected, result)
+            label_changes = 0
             for name, a, b in zip(outputs, expected, aligned):
-                np.testing.assert_allclose(a, b, rtol=.003, atol=.003, err_msg=f'frame {index}: {name}')
-            occ_delta = abs(expected[3] - result[3])
-            disagree = expected[3].argmax(-1) != result[3].argmax(-1)
-            top = np.partition(expected[3], -2, axis=-1)[..., -2:]
-            assert np.all((top[..., 1] - top[..., 0])[disagree] <= 2 * occ_delta.max(-1)[disagree] + 1e-6)
-            row = (f'frame={index} history={source[9].item()} max_occ_logit_error={occ_delta.max():.8g} '
-                   f'category_changes={disagree.sum()}')
+                if name == 'occ_label':
+                    label_changes = int(np.count_nonzero(a != b))
+                    if label_changes:
+                        margin = np.partition(logits, -2, axis=-1)[..., -2:]
+                        margin = (margin[..., 1] - margin[..., 0]).transpose(0, 3, 2, 1)
+                        bad = (a != b) & (margin > 2e-4)
+                        if bad.any():
+                            raise AssertionError(
+                                f'frame {index}: {int(bad.sum())} non-tie OCC label changes')
+                else:
+                    np.testing.assert_allclose(a, b, rtol=.003, atol=.003,
+                                               err_msg=f'frame {index}: {name}')
+            if label_output:
+                row = (f'frame={index} history={source[9].item()} '
+                       f'occ_label_changes={label_changes}')
+            else:
+                occ_delta = abs(expected[3] - result[3])
+                disagree = expected[3].argmax(-1) != result[3].argmax(-1)
+                top = np.partition(expected[3], -2, axis=-1)[..., -2:]
+                assert np.all((top[..., 1] - top[..., 0])[disagree] <= 2 * occ_delta.max(-1)[disagree] + 1e-6)
+                row = (f'frame={index} history={source[9].item()} max_occ_logit_error={occ_delta.max():.8g} '
+                       f'category_changes={disagree.sum()}')
             print(row, flush=True)
             report.append(row)
             rows.append(write_frame(root / 'calibration', index, names, arrays))
@@ -276,6 +333,8 @@ def main():
                         help='S7 output directory (default onnx/s7)')
     parser.add_argument('--frames', type=int, default=4, help='S7 validation/calibration frames')
     parser.add_argument('--buckets', type=Path, help='optional JSON list of [width, row capacity] pairs')
+    parser.add_argument('--occ-output', choices=('logits', 'label'), default='label',
+                        help='logits: [B,X,Y,Dz,C] FP32; label: [B,Dz,Y,X] INT32 with in-graph argmax')
     args = parser.parse_args()
     return export_s7_single(args)
 

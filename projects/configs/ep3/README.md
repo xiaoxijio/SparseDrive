@@ -114,10 +114,11 @@ conda activate sparsedrive
 # 例：d1
 bash scripts/train_ep1.sh projects/configs/ep3/d1.py
 
-# 例：d2
 bash scripts/train_ep1.sh projects/configs/ep3/d2.py
-
 bash scripts/train_ep1.sh projects/configs/ep3/d3.py
+bash scripts/train_ep1.sh projects/configs/ep3/d4.py
+bash scripts/train_ep1.sh projects/configs/ep3/d5.py
+bash scripts/train_ep1.sh projects/configs/ep3/d6.py
 ```
 
 `scripts/train_ep1.sh` 会先跑默认的 450-anchor 生成脚本（不会覆盖已存在的 300-anchor 文件），然后启动 4 卡训练。d1/d6 依赖的 `kmeans_det_300.npy` 必须提前存在。

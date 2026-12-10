@@ -221,6 +221,22 @@ validation_passed=True
 | `next_history_anchor` | `1×300×11` | 下一帧 anchor |
 | `next_history_confidence` | `1×300` | 下一帧置信度 |
 
+### 5.2 可选：OCC label 输出（方案 A）
+
+如果只需要 OCC 类别标签，可使用：
+
+```bash
+PYTHONPATH=. python tools/export_ep1_npu.py --model s7   --config projects/configs/ep3/d1.py --checkpoint ckpt/d1.pth   --output onnx/d1_label --occ-output label --frames 4
+```
+
+此时 OCC head 使用两个 1×1 Conv（保持 channel-first），并在图内执行 ArgMax；不再有 128 通道的 head transpose。输出变为：
+
+```text
+occ_label  [1,16,128,128]  INT32
+```
+
+而不是 `occ_logits [1,128,128,16,18]`。主机不需要再做 argmax，但不能再拿到 18 类 logits；需要 logits 时保持默认 `--occ-output logits`。
+
 ---
 
 ## 6. 编译

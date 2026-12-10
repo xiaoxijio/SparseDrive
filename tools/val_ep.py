@@ -81,7 +81,7 @@ class PthRunner:
                     qat=self.qat_meta, observers_frozen=bool(self.qat_meta),
                     inference_host_seconds=self.seconds)
 
-
+# PYTHONPATH=. python tools/val_ep.py ckpt/d1.pth --config projects/configs/ep3/d1.py --output val/d1
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('model', help='ONNX model or PyTorch checkpoint; suffix selects backend')
