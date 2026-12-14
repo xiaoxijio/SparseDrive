@@ -12,6 +12,7 @@ vis/
 val/
 lib/
 onnx/
+board_frames/
 
 *.egg-info
 build/
