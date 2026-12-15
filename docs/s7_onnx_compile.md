@@ -338,3 +338,38 @@ bash 03_omg.sh
 # 测速
 bash 05_inference.sh models/d1.ortm
 ```
+
+
+## 量化调优记录（d8）
+
+### 校准集与算法
+
+- 原先 4 帧 MaxMin 校准只用于打通流程；扩充到 16 帧（16 个不同 scene）后，纯 MaxMin 反而变差：离群帧会拉大 per-tensor scale，使正常值量化等级变少。
+- 16 帧 + `percentile(percent=0.9999)` 在 4 帧留出验证上比 4 帧 MaxMin 更好：
+  - sorted score corr `0.970 -> 0.977`
+  - top-50 匹配 box 中心距离 `22.67m -> 11.37m`
+  - OCC label match `0.931 -> 0.947`
+  - logits MAE `1.085 -> 0.994`
+  - 代价：SDK 单核模拟 `91.67ms -> 95.43ms`（约 +3.8ms）
+- 编译时可通过环境变量选择：
+  - `EP1_ACTIVATION_ALGORITHM=percentile EP1_PERCENT=0.9999`
+  - 可用 `EP1_CALIB_DATA_NUM` 限制参与校准的帧数。
+- 仅增加校准帧数而不换算法（MaxMin）不建议直接上线。
+
+### 量化友好的计算形式
+
+已把等价但更适合量化的写法同步到训练/导出路径：
+
+- `blocks.py:project_points`：把 `1/image_wh` 预先折入投影矩阵，用一次带界限的除法替代两次除法，限制投影中间值范围。
+- `blocks.py:feature_sampling`：边界 mask 改为算术 0/1 mask。
+- `deployment.py:single_temporal_attention`：用 softmax 后置 0/1 mask + 归一化替代 `-1e4` 有限哨兵；数学上等价于只在有效 key 上做 softmax，避免 1e4 离群值破坏 S8 score 量化。
+- `temporal.py:PaddedSparse4DHead.graph_model`：用算术选择替代 `torch.where`。
+- `detection3d_blocks.py` / `ep1/box_blocks.py`：`sigmoid(x)-0.5` 改写为等价的 `0.5*tanh(0.5*x)`，输出居中、更利于对称量化。
+- 这些改动已通过 `onnx/d8_v3` 的 4 帧导出校验与 OMG NPU 算子检查（1160 个算子全部 Supported）；旧 checkpoint 权重无需重新加载不同结构。
+
+### FP16 数量与放宽
+
+- 当前 163 个 FP16 张量中约 88 个是 Reshape/Transpose/Slice/Squeeze/Unsqueeze/Concat/Gather/Flatten 之类的视图张量，其余约 75 个是几何坐标/kps/投影实际算术路径。
+- 直接删除这 88 个视图 FP16 配置会导致 OMG 编译失败（几何 FP16 无法沿视图传播，出现 Convolution 格式/内核初始化错误），不能简单放宽。
+- 额外把 attention score/softmax/context 标 FP16（+23 个张量）没有改善 4 帧留出结果，反而模拟时延从 `91.7ms` 增至 `97.0ms`，已回退，不纳入默认配置。
+- 当前主要时延仍在卷积、tensorcopy、argmax 与大 Gather；FP16 几何子图是小张量路径，不能只按 FP16 数量判断收益。

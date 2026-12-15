@@ -177,7 +177,8 @@ class BEVRender:
             score = result['scores_3d'][i]
             if score < SCORE_THRESH: 
                 continue
-            color = color_mapping[result['instance_ids'][i] % len(color_mapping)]
+            ids = result.get('instance_ids')
+            color = color_mapping[(ids[i] if ids is not None else i) % len(color_mapping)]
 
             # draw corners
             corners = box3d_to_corners(bboxes)[i, [0, 3, 7, 4, 0]]
@@ -203,7 +204,8 @@ class BEVRender:
             score = result['scores_3d'][i]
             if score < SCORE_THRESH: 
                 continue
-            color = color_mapping[result['instance_ids'][i] % len(color_mapping)]
+            ids = result.get('instance_ids')
+            color = color_mapping[(ids[i] if ids is not None else i) % len(color_mapping)]
             center = bboxes[i, :3]
             centers = [center]
             for j in range(period[i]):
@@ -287,7 +289,7 @@ class BEVRender:
                                 colormap='winter', dot_size=dot_size)
     
     def draw_map_gt(self, data):
-        if not self.plot_choices['map']:
+        if not self.plot_choices['map'] or 'map_infos' not in data:
             return
         vectors = data['map_infos']
         for label, vector_list in vectors.items():

@@ -17,16 +17,25 @@ def qat_tool():
     return quantize_tool
 
 
-def convolution_paths(model, recipe):
+def quantizable_paths(model, recipe):
     scopes = tuple(recipe['scopes'])
+    types = [nn.Conv2d]
+    if recipe.get('quantize_linear', False):
+        types.append(nn.Linear)
+    types = tuple(types)
     paths = [name for name, child in model.named_modules()
-             if isinstance(child, nn.Conv2d) and any(
+             if isinstance(child, types) and any(
                  name == scope or name.startswith(scope + '.') for scope in scopes)]
     missing = [scope for scope in scopes if not any(
         name == scope or name.startswith(scope + '.') for name in paths)]
     if missing:
-        raise ValueError('QAT scopes contain no Conv2d: ' + ', '.join(missing))
+        raise ValueError('QAT scopes contain no quantizable module: ' + ', '.join(missing))
     return paths
+
+
+def convolution_paths(model, recipe):
+    """Backward-compatible alias; Conv2d-only when quantize_linear is absent."""
+    return quantizable_paths(model, recipe)
 
 
 def _persist_scales(module):
@@ -40,6 +49,27 @@ def _persist_scales(module):
             if isinstance(value, torch.Tensor) and name not in child._buffers and name not in child._parameters:
                 delattr(child, name)
                 child.register_buffer(name, value.detach().clone())
+
+
+def _traceable_leaf(module):
+    """Return a plain leaf for FX tracing.
+
+    mmcv.cnn.bricks.wrappers.Linear uses a Python control-flow check that FX
+    cannot trace.  Copy its parameters into a plain nn.Linear; the SDK
+    quantized module then owns the copied weights and has the same state_dict
+    schema every time conversion is repeated.
+    """
+    if type(module) is nn.Linear:
+        return module
+    if isinstance(module, nn.Linear):
+        plain = nn.Linear(module.in_features, module.out_features,
+                          bias=module.bias is not None)
+        with torch.no_grad():
+            plain.weight.copy_(module.weight)
+            if module.bias is not None:
+                plain.bias.copy_(module.bias)
+        return plain
+    return module
 
 
 def attention_fp16_only(model):
@@ -69,7 +99,7 @@ def convert_convolutions(model, recipe, forward_example):
         raise ValueError('This recipe currently implements fake_quantization INT8 only')
     q = qat_tool()
     q.initialize()
-    paths = convolution_paths(model, recipe)
+    paths = quantizable_paths(model, recipe)
     examples, handles = {}, []
     limit = int(recipe.get('calibration_max_batch', 6))
     if limit < 1:
@@ -99,8 +129,8 @@ def convert_convolutions(model, recipe, forward_example):
         parent = model.get_submodule(parent_name) if parent_name else model
         original = parent._modules[leaf]
         # Sequential provides a call_module node even when the original is a
-        # bare Conv2d; tracing a root Conv2d itself can bypass SDK conversion.
-        quant = q.create_quant_model(nn.Sequential(original), fuse_bn=False,
+        # bare Conv2d/Linear; tracing a root leaf itself can bypass SDK conversion.
+        quant = q.create_quant_model(nn.Sequential(_traceable_leaf(original)), fuse_bn=False,
                                      chip_type=recipe.get('chip_type', 'LQ560PlusV200'))
         quant = q.optimize_and_initialize_model(quant, examples.pop(name))
         _persist_scales(quant)
@@ -208,6 +238,8 @@ def validate_recipe(checkpoint, recipe):
     for key in ('scopes', 'chip_type', 'algorithm'):
         if saved['recipe'].get(key) != recipe.get(key):
             raise ValueError('QAT checkpoint/config disagree on ' + key)
+    if bool(saved['recipe'].get('quantize_linear', False)) != bool(recipe.get('quantize_linear', False)):
+        raise ValueError('QAT checkpoint/config disagree on quantize_linear')
 
 
 class OritekQATHook(Hook):
@@ -265,17 +297,22 @@ def restore_qat_for_eval(model, checkpoint, recipe, *, native_attention=True):
         raise RuntimeError('QAT SDK must match checkpoint version ' + saved_version)
     q = qat_tool()
     q.initialize()
-    paths = convolution_paths(model, recipe)
+    paths = quantizable_paths(model, recipe)
     model.cpu().float()
     for name in paths:
         parent_name, _, leaf = name.rpartition('.')
         parent = model.get_submodule(parent_name) if parent_name else model
         original = parent._modules[leaf]
-        quant = q.create_quant_model(nn.Sequential(original), fuse_bn=False,
+        quant = q.create_quant_model(nn.Sequential(_traceable_leaf(original)), fuse_bn=False,
                                      chip_type=recipe['chip_type'])
-        size = max(8, max(original.kernel_size) * max(original.dilation) + 1)
-        quant = q.optimize_and_initialize_model(
-            quant, torch.zeros(1, original.in_channels, size, size))
+        if isinstance(original, nn.Conv2d):
+            size = max(8, max(original.kernel_size) * max(original.dilation) + 1)
+            sample = torch.zeros(1, original.in_channels, size, size)
+        elif isinstance(original, nn.Linear):
+            sample = torch.zeros(1, original.in_features)
+        else:
+            raise TypeError('Unsupported QAT module: ' + name)
+        quant = q.optimize_and_initialize_model(quant, sample)
         _persist_scales(quant)
         parent._modules[leaf] = quant
     model.occ_branch.view_transform._non_persistent_buffers_set.discard('frustum')

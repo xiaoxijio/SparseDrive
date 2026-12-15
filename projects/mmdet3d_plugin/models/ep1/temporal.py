@@ -138,4 +138,7 @@ class PaddedSparse4DHead(Sparse4DHead):
                                       query_pos=query_pos, key_pos=key_pos, **kwargs)
         # Match Sparse4DHead with no cache: key/value=None -> current query.
         current = super().graph_model(index, query, query_pos=query_pos, **kwargs)
-        return torch.where(valid[:, None, None], history, current)
+        # Arithmetic selection is equivalent for finite values and avoids Select
+        # on NPU / in quantized training.
+        mask = valid[:, None, None].to(history.dtype)
+        return history * mask + current * (1. - mask)

@@ -205,15 +205,27 @@ class DeformableFeatureAggregation(BaseModule):
         pts_extend = torch.cat(
             [key_points, torch.ones_like(key_points[..., :1])], dim=-1
         )
+        # Quantization-friendly equivalent of dividing by image_wh after the
+        # projection: fold 1/image_wh into the projection matrix once, then
+        # perform a single bounded ratio divide.  The [-0.5, 1.5] clamp keeps
+        # FP16 intermediates small and preserves all in-image coordinates
+        # (0, 1); clamped out-of-image points stay outside the [-1, 1]
+        # grid_sample support and are zero-padded / masked exactly as before.
+        if image_wh is not None:
+            scale = torch.cat(
+                [1.0 / image_wh, image_wh.new_ones(image_wh.shape[:-1] + (2,))],
+                dim=-1,
+            )
+            projection_mat = projection_mat * scale[..., :, None]
         points_2d = torch.matmul(
             projection_mat[:, :, None, None], pts_extend[:, None, ..., None]
         ).squeeze(-1)
-        points_2d = points_2d[..., :2] / torch.clamp(
-            points_2d[..., 2:3], min=1e-5
-        )
-        if image_wh is not None:
-            points_2d = points_2d / image_wh[:, :, None, None]
-        return points_2d
+        z = torch.clamp(points_2d[..., 2:3], min=1e-5)
+        if image_wh is None:
+            return points_2d[..., :2] / z
+        z2 = torch.cat([z, z], dim=-1)
+        xy = torch.maximum(torch.minimum(points_2d[..., :2], 1.5 * z2), -0.5 * z2)
+        return torch.div(xy, z2)
 
     @staticmethod
     def feature_sampling(
@@ -232,7 +244,9 @@ class DeformableFeatureAggregation(BaseModule):
         )
         # The original CUDA kernel rejects normalized x/y <= 0 or >= 1.
         # grid_sample alone blends zero padding at these exact boundaries.
-        valid = ((points_2d > 0) & (points_2d < 1)).all(dim=-1)
+        # Arithmetic mask is equivalent for finite values and quantization-friendly.
+        valid_xy = (points_2d > 0).to(points_2d.dtype) * (points_2d < 1).to(points_2d.dtype)
+        valid = valid_xy[..., 0] * valid_xy[..., 1]
         points_2d = points_2d * 2 - 1
         points_2d = points_2d.flatten(end_dim=1)
 

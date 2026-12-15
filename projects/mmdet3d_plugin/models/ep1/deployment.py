@@ -66,10 +66,14 @@ def single_temporal_attention(self, index, query, key=None, value=None,
     # Only the first T history keys are valid. First frames use all Q current keys.
     keep = torch.cat([query.new_ones(b, key.shape[1]),
                       (1. - self.instance_bank.mask.to(query.dtype))[:, None].expand(b, pad)], 1)
-    # A finite negative sentinel has the same softmax behavior as -inf here,
-    # but keeps the graph on Mul/Add instead of Select.
-    scores = scores * keep[:, None, None, :] + (keep[:, None, None, :] - 1) * 1e4
-    context = (scores.softmax(-1) @ v).transpose(1, 2).reshape(b, nq, channels)
+    # Quantization-friendly equivalent of masking invalid keys with -1e4 before
+    # softmax: softmax first, zero invalid weights, then renormalize over valid
+    # keys.  Exactly softmax over the valid subset, without a 1e4 outlier that
+    # destroys S8 score quantization.
+    keep = keep[:, None, None, :]
+    weights = scores.softmax(-1) * keep
+    weights = weights / weights.sum(-1, keepdim=True)
+    context = (weights @ v).transpose(1, 2).reshape(b, nq, channels)
     result = torch.cat([query, query_pos], -1) + mha.out_proj(context)
     return self.fc_after(result)
 
@@ -81,6 +85,7 @@ def numeric_boundary_sampling(feature_maps, key_points, projection_mat, image_wh
     valid_xy = (points > 0).to(points.dtype) * (points < 1).to(points.dtype)
     valid = valid_xy[..., 0] * valid_xy[..., 1]
     grid = (points * 2 - 1).flatten(end_dim=1)
+    grid = torch.clamp(grid, -2.0, 2.0)  # avoid FP16 overflow for out-of-image points
     features = torch.stack([F.grid_sample(f.flatten(end_dim=1), grid,
                                         mode='bilinear', padding_mode='zeros', align_corners=False)
                             for f in feature_maps], dim=1)

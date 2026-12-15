@@ -59,10 +59,13 @@ def project_points_export(key_points, projection_mat, image_wh):
     matrix = projection_mat * scale[..., :, None]
     points = torch.matmul(matrix[:, :, None, None], pts_extend[:, None, ..., None]).squeeze(-1)
     z = torch.clamp(points[..., 2:3], min=1e-5)
-    # torch.div with a tensor numerator exports as ONNX Div; a Python
-    # `1.0 / z` becomes Reciprocal, which OMG 2.1.6 does not support.
-    inverse = torch.div(torch.ones_like(z), z)
-    return points[..., :2] * inverse
+    # GridSample zero-pads outside [-1,1] and the valid mask discards xy/z
+    # outside (0,2).  Clamp xy to normalized [-1,3] *before* dividing so FP16
+    # never sees huge 1/z or xy/z intermediates (on NPU those overflow to
+    # inf/NaN and collapse the sampling grid).  In-range values are unchanged.
+    z2 = torch.cat([z, z], dim=-1)
+    xy = torch.maximum(torch.minimum(points[..., :2], 3.0 * z2), -z2)
+    return torch.div(xy, z2)
 
 
 def optimized_boundary_sampling(feature_maps, key_points, projection_mat,
@@ -78,6 +81,9 @@ def optimized_boundary_sampling(feature_maps, key_points, projection_mat,
     # points are 2*x_norm, 2*y_norm: the original 0..1 bounds become 0..2.
     valid_xy = (points > 0).to(points.dtype) * (points < 2).to(points.dtype)
     valid = valid_xy[..., 0] * valid_xy[..., 1]
+    # project_points_export already bounds normalized xy/z to [-1, 3], so
+    # grid is in [-2, 2] without an extra Clip op (OMG quantizes that Clip
+    # output to 8-bit, which destroys sampling accuracy).
     grid = (points - 1).flatten(end_dim=1)
     bs, num_cams = feature_maps[0].shape[:2]
     num_anchor, num_pts = key_points.shape[1:3]

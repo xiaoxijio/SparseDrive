@@ -120,7 +120,8 @@ class CamRender:
                 score = result['scores_3d'][i]
                 if score < SCORE_THRESH: 
                     continue
-                color = color_mapping[result['instance_ids'][i] % len(color_mapping)]
+                ids = result.get('instance_ids')
+                color = color_mapping[(ids[i] if ids is not None else i) % len(color_mapping)]
                 
                 center = bboxes[i, 0 : 3]
                 box_dims = bboxes[i, 3 : 6]
@@ -163,7 +164,8 @@ class CamRender:
                 score = result['scores_3d'][i]
                 if score < SCORE_THRESH: 
                     continue
-                color = color_mapping[result['instance_ids'][i] % len(color_mapping)]
+                ids = result.get('instance_ids')
+                color = color_mapping[(ids[i] if ids is not None else i) % len(color_mapping)]
                 
                 traj_score = result['trajs_score'][i].numpy()
                 traj = result['trajs_3d'][i].numpy()

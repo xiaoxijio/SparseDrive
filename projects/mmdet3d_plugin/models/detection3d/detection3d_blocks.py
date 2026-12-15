@@ -192,12 +192,13 @@ class SparseBox3DKeyPointsGenerator(BaseModule):
         size = anchor[..., None, [W, L, H]].exp()
         key_points = self.fix_scale * size
         if self.num_learnable_pts > 0 and instance_feature is not None:
-            learnable_scale = (
-                self.learnable_fc(instance_feature)
-                .reshape(bs, num_anchor, self.num_learnable_pts, 3)
-                .sigmoid()
-                - 0.5
+            # sigmoid(x) - 0.5 == 0.5 * tanh(0.5 * x), but centered and
+            # without subtracting a large 0.5 constant from a [0,1] sigmoid
+            # output; better for symmetric activation quantization.
+            x = self.learnable_fc(instance_feature).reshape(
+                bs, num_anchor, self.num_learnable_pts, 3
             )
+            learnable_scale = 0.5 * torch.tanh(0.5 * x)
             key_points = torch.cat(
                 [key_points, learnable_scale * size], dim=-2
             )

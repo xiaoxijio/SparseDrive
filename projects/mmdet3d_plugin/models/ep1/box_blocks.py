@@ -36,8 +36,9 @@ class ExportableBoxKeyPoints(SparseBox3DKeyPointsGenerator):
         size = anchor[..., None, 3:6].exp()
         points = self.fix_scale * size
         if self.num_learnable_pts > 0 and instance_feature is not None:
-            learned = self.learnable_fc(instance_feature).reshape(
-                anchor.shape[0], anchor.shape[1], self.num_learnable_pts, 3).sigmoid() - .5
+            x = self.learnable_fc(instance_feature).reshape(
+                anchor.shape[0], anchor.shape[1], self.num_learnable_pts, 3)
+            learned = 0.5 * torch.tanh(0.5 * x)
             points = torch.cat([points, learned * size], -2)
         sine, cosine = anchor[..., 6:7], anchor[..., 7:8]
         x = cosine * points[..., 0] - sine * points[..., 1]

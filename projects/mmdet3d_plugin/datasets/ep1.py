@@ -56,7 +56,7 @@ class NuScenesDetOccDataset(NuScenes3DDataset):
                       timestamp=info['timestamp'] / 1e6,
                       lidar2global=ego2global @ lidar2ego,
                       occ_ego2lidar=np.linalg.inv(lidar2ego), occ_path=self.get_occ_path(index))
-        image_paths, projections, intrinsics = [], [], []
+        image_paths, projections, intrinsics, lidar2cams = [], [], [], []
         for camera in info['cams'].values():
             sensor2lidar = np.eye(4)
             sensor2lidar[:3, :3] = camera['sensor2lidar_rotation']
@@ -65,10 +65,13 @@ class NuScenesDetOccDataset(NuScenes3DDataset):
             projection = np.eye(4)
             projection[:3, :3] = intrinsic
             image_paths.append(camera['data_path'])
-            projections.append(projection @ np.linalg.inv(sensor2lidar))
+            lidar2cam = np.linalg.inv(sensor2lidar)
+            projections.append(projection @ lidar2cam)
+            # Official cam_render.py stores lidar2cam transposed (translation in row 3).
+            lidar2cams.append(lidar2cam.T.copy())
             intrinsics.append(intrinsic)
         result.update(img_filename=image_paths, lidar2img=projections,
-                      cam_intrinsic=intrinsics)
+                      cam_intrinsic=intrinsics, lidar2cam=lidar2cams)
         result.update(self.get_ann_info(index))
         return result
 

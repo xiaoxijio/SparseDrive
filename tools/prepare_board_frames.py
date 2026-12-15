@@ -13,6 +13,7 @@ import torch
 from mmcv import Config
 from mmdet.datasets import build_dataset
 
+from projects.mmdet3d_plugin.datasets.ep1 import crop_occ
 from projects.mmdet3d_plugin.models.ep1.deployment import history_is_valid
 from projects.mmdet3d_plugin.models.ep1.flashocc import IndexedLSSViewTransform
 from tools.ep1_common import load_model, sample_to_device, make_export_inputs
@@ -89,10 +90,21 @@ def main():
             for name, value in zip(names, values):
                 value.numpy().tofile(frame / f'{name}.bin')
             (frame / 'inputs.txt').write_text('\n'.join(n + '.bin' for n in names) + '\n')
+            with np.load(dataset.get_occ_path(index)) as label:
+                occ_gt = crop_occ(label['semantics'], dataset.occ_source_grid,
+                                  dataset.occ_grid).transpose(2, 1, 0)
+                occ_mask = crop_occ(label['mask_camera'], dataset.occ_source_grid,
+                                    dataset.occ_grid).transpose(2, 1, 0)
+            occ_gt.astype(np.uint8).tofile(frame / 'occ_gt.bin')
+            occ_mask.astype(np.uint8).tofile(frame / 'occ_mask.bin')
+            info = dataset.data_infos[index]
+            images = [c['data_path'] for c in info['cams'].values()]
+            ann = dataset.get_ann_info(index)
             (frame / 'meta.json').write_text(json.dumps(dict(
-                index=index, token=dataset.data_infos[index]['token'],
-                scene=meta['scene_token'],
-                timestamp=float(meta['timestamp']))) + '\n')
+                index=index, token=info['token'], scene=meta['scene_token'],
+                timestamp=float(meta['timestamp']), images=images,
+                gt_boxes=ann['gt_bboxes_3d'].tolist(),
+                gt_labels=ann['gt_labels_3d'].tolist())) + '\n')
             frames.append(str(frame.resolve()))
             outputs = model.forward_export(*source)
             cache = [v.numpy() for v in outputs[4:]]
