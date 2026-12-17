@@ -21,6 +21,7 @@
 | `d7.py` | 组合 d1+d2+d3（保留 3 层 FPN） | `ckpt/d7_from_s7_init.pth` | 300/150 query + 9 点 + 3 decoder；ORTM 实测 100.43 ms | 中：三项叠加，需联合 fine-tune |
 | `d8.py` | 在 d7 基础上 query 300→250（150 新 + 100 历史）；decoder top-k 250 | `ckpt/d8_from_s7_init.pth` | 9 点 + 3 decoder + 3 层 FPN；ORTM 实测 92.28 ms | 中高：历史进一步缩短 |
 | `d9.py` | 在 d8 基础上历史 100→50，总 query 200（150 新 + 50 历史） | `ckpt/d9_from_s7_init.pth` | 新实例保持 150；预计约 82–88 ms | 高：历史只剩 50 |
+| `d10.py` | 在 d8 基础上当前帧新实例 150→100，历史保持 100，总 query 200（100 新 + 100 历史）；decoder top-k 200 | `ckpt/d10_from_s7_init.pth` | 与 d9 同为 200 query，保留更多历史；预计约 82–88 ms | 高：新实例 query 减少，可能影响当前帧召回 |
 
 说明：
 
@@ -60,6 +61,19 @@
 之所以优先减历史而不是当前 query：d1/d8 已经说明历史 query 的冗余较大，而当前 150 个新实例 query
 直接决定当前帧的检测召回；继续砍新实例 query 风险更大。需要 `data/kmeans/kmeans_det_200.npy`。
 预计 ORTM 时延约 **82–88 ms**，精度待训练验证。
+
+### d10 说明
+
+`d10.py` 继承 `d8.py`，改为减**当前/新实例 query**，历史保持 d8 的 100：
+
+- `num_anchor 250→200`，`num_temp_instances` 保持 100；
+- 因此是 **100 个新实例 query + 100 个历史 query**，总数 200；
+- `decoder.num_output 250→200`；
+- 保留 d7/d8 的 9 个采样点、3 轮 decoder 和 3 层检测 FPN。
+
+d10 与 d9 的总 query 数相同（200），用于对比“减历史（d9：150 新 + 50 历史）”和
+“减当前新实例（d10：100 新 + 100 历史）”的精度代价。新实例 query 直接决定当前帧召回，
+因此 d10 的检测召回风险比 d9 更高，但历史时序信息更完整。共用 `data/kmeans/kmeans_det_200.npy`。
 
 ## 训练环境
 
@@ -118,14 +132,14 @@ python tools/prepare/prepare_ep1_anchors.py \
 
 如果机器上已有 `kmeans_det_250.npy`，脚本会检查形状后直接保留。
 
-### 2.2 200 anchors（d9）
+### 2.2 200 anchors（d9/d10）
 
 ```bash
 python tools/prepare/prepare_ep1_anchors.py \
   --clusters 200 --output data/kmeans/kmeans_det_200.npy
 ```
 
-如果机器上已有 `kmeans_det_200.npy`，脚本会检查形状后直接保留。
+如果机器上已有 `kmeans_det_200.npy`，脚本会检查形状后直接保留。d9 和 d10 共用该文件。
 
 ### 3. S7 派生初始化（d1/d2/d3/d4/d5/d6/d7）
 
@@ -136,7 +150,7 @@ cd /root/SparseDrive
 source /root/miniconda3/etc/profile.d/conda.sh
 conda activate sparsedrive
 
-for d in d1 d2 d3 d4 d5 d6 d7 d8 d9; do
+for d in d1 d2 d3 d4 d5 d6 d7 d8 d9 d10; do
   python tools/prepare/prepare_ep3_weights.py \
     --config projects/configs/ep3/${d}.py \
     --source ckpt/s7.pth
@@ -174,10 +188,11 @@ bash scripts/train_ep1.sh projects/configs/ep3/d5.py   # 已淘汰，仅复现
 bash scripts/train_ep1.sh projects/configs/ep3/d6.py   # 已淘汰，仅复现
 bash scripts/train_ep1.sh projects/configs/ep3/d7.py
 bash scripts/train_ep1.sh projects/configs/ep3/d8.py
-bash scripts/train_ep1.sh projects/configs/ep3/d9.py
+bash scripts/train_ep1.sh projects/configs/ep3/d9.py   # 已淘汰，仅复现
+bash scripts/train_ep1.sh projects/configs/ep3/d10.py
 ```
 
-`scripts/train_ep1.sh` 会先跑默认的 450-anchor 生成脚本（不会覆盖已存在的 300-anchor 文件），然后启动 4 卡训练。d1/d6/d7 依赖 `kmeans_det_300.npy`；d8 依赖 `kmeans_det_250.npy`；d9 依赖 `kmeans_det_200.npy`，都要提前存在。
+`scripts/train_ep1.sh` 会先跑默认的 450-anchor 生成脚本（不会覆盖已存在的 300-anchor 文件），然后启动 4 卡训练。d1/d6/d7 依赖 `kmeans_det_300.npy`；d8 依赖 `kmeans_det_250.npy`；d9/d10 依赖 `kmeans_det_200.npy`，都要提前存在。
 
 ## 评估
 
@@ -206,7 +221,8 @@ PYTHONPATH=. python tools/val_ep.py \
 5. **d7**：d1+d2+d3 的安全组合，保留 3 层 FPN；在 d1/d2/d3 都确认后再联合 fine-tune。
 6. **d8**：在 d7 基础上把历史 query 从 150 降到 100，验证 query 继续下降的精度代价。
 7. **d9**：历史 100→50、新实例保持 150；更激进地压历史 query。
-8. **d6**：包含 d4 的 2 层 FPN，d4 实测 mAP 22.8，d6 不作为可用模型。
+8. **d10**：新实例 150→100、历史保持 100；与 d9 同为 200 query，用于对比减新实例和减历史的精度差异。
+9. **d6**：包含 d4 的 2 层 FPN，d4 实测 mAP 22.8，d6 不作为可用模型。
 
 ## 备注
 
