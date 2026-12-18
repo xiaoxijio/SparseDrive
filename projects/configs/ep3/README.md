@@ -189,7 +189,7 @@ bash scripts/train_ep1.sh projects/configs/ep3/d6.py   # 已淘汰，仅复现
 bash scripts/train_ep1.sh projects/configs/ep3/d7.py
 bash scripts/train_ep1.sh projects/configs/ep3/d8.py
 bash scripts/train_ep1.sh projects/configs/ep3/d9.py   # 已淘汰，仅复现
-bash scripts/train_ep1.sh projects/configs/ep3/d10.py
+bash scripts/train_ep1.sh projects/configs/ep3/d10.py  # 已淘汰，仅复现
 ```
 
 `scripts/train_ep1.sh` 会先跑默认的 450-anchor 生成脚本（不会覆盖已存在的 300-anchor 文件），然后启动 4 卡训练。d1/d6/d7 依赖 `kmeans_det_300.npy`；d8 依赖 `kmeans_det_250.npy`；d9/d10 依赖 `kmeans_det_200.npy`，都要提前存在。
